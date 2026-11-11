@@ -98,6 +98,7 @@ These, and every one marked "decided with JP" in `.claude/rules/`.
 - Dependabot still proposes the actions and the mail libraries in pull requests, where the CI tests them.
 - main has a ruleset that requires the two checks of the CI; JP, an owner of the organization, bypasses it, so a push goes straight. The CI runs on every push to main, on its last commit only.
 - Work that must outlive a machine is pushed, as main or as a branch, not kept in a stash.
+- What is planned is in the GitHub issues labelled `planned` (`gh issue list --label planned`); a new plan goes there, not in this file.
 - Commit messages as in ElektoMailPosh: `feat:`, `fix:`, `ci:`, `docs:`, `test:`, `deps:`, with the new version at the end when it changes (`...; 0.9.1`), or `chore:` for a commit that only makes a release.
 - A release: when JP says so, a round of review first (in Claude Code with Fable, as for 0.9.0). Then the version and its `## <version>` notes in the manifest (one line for each change, written for whoever uses the module), pushed to main.
 - Then the tag `v<version>` on the last commit of that push, once its CI is green: `publish.yml` stops unless both checks of the CI passed on the tagged commit, and a commit in the middle of a push has none. Details in `.claude/rules/release.md`.
