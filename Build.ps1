@@ -22,11 +22,17 @@ before committing or tagging.
 
 .PARAMETER ExpectedVersion
 When given (the publish workflow passes the tag version), fails unless the manifest declares this
-version, and, unless -SkipTests, when smtp4dev is not on the PATH, so that a release is never built with
-the tests against it skipped.
+version, and, unless -SkipTests or -StageOnly, when smtp4dev is not on the PATH, so that a release is never
+built with the tests against it skipped.
 
 .PARAMETER SkipTests
 Does not run the Pester tests.
+
+.PARAMETER StageOnly
+Only restores the mail libraries, checks the syntax and the manifest, and stages the package. It runs
+nothing but this script, PowerShell itself and the restore of the .NET SDK, which fails unless the libraries
+have the hashes of the lock file: no analyzer, no Pester, no other module. The publish workflow builds so the
+package it publishes, away from the tools of the tests.
 
 .EXAMPLE
 ./Build.ps1
@@ -36,7 +42,8 @@ Does not run the Pester tests.
 #>
 param (
     [string]$ExpectedVersion,
-    [switch]$SkipTests
+    [switch]$SkipTests,
+    [switch]$StageOnly
 )
 
 $ErrorActionPreference = 'Stop'
@@ -176,7 +183,10 @@ Write-Host "Manifest OK (version $($manifest.Version), with its release notes)."
 
 # 4. Static analysis: errors fail the build, warnings are only shown. In the tests, Pester's blocks share
 #    variables in ways the analyzer cannot follow, and the helpers that write files need no ShouldProcess.
-if (Get-Module -ListAvailable PSScriptAnalyzer) {
+if ($StageOnly) {
+    Write-Host 'Only staging (-StageOnly): no static analysis, no tests.'
+}
+elseif (Get-Module -ListAvailable PSScriptAnalyzer) {
     $severity = 'Error', 'Warning'
     $sources = "$moduleName.psd1", "$moduleName.psm1", 'Build.ps1', 'Private', 'Public' | ForEach-Object { Join-Path $PSScriptRoot $_ }
     $findings = @(
@@ -202,7 +212,8 @@ else {
 # accounts is not the real one either: in this process, $HOME, which the module goes by, is fixed when it starts. The
 # build fails if the accounts of this machine changed (Get-AccountState), or if a test left accounts in the temporary
 # folder, where only a test that wrote outside its test drive would put them.
-if ($SkipTests) {
+if ($StageOnly) { }
+elseif ($SkipTests) {
     Write-Warning 'Skipping the tests (-SkipTests).'
 }
 elseif ($pester = Get-Module -ListAvailable Pester | Where-Object Version -GE '5.0' | Sort-Object Version -Descending | Select-Object -First 1) {
@@ -284,6 +295,7 @@ if (-not $region.Success) { throw "$moduleName.psm1 has no '#region Functions' f
 $merged = $loader.Substring(0, $region.Index) + ($functions -join [Environment]::NewLine) + $loader.Substring($region.Index + $region.Length)
 [IO.File]::WriteAllText((Join-Path $outDir "$moduleName.psm1"), $merged, [Text.UTF8Encoding]::new($false))
 Write-Host "Package staged at $outDir."
+if ($StageOnly) { return }
 
 # 7. Import the package in a clean process: it loads the mail libraries it carries, and every function in
 #    the manifest is exported and has its help

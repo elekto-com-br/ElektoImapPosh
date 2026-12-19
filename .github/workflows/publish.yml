@@ -1,67 +1,76 @@
 name: Publish to PowerShell Gallery
 
+# A tag v1.2.3 publishes version 1.2.3, once it is approved. Started by hand, on main, this is a rehearsal:
+# everything but the publication and the release.
 on:
   push:
     tags:
       - 'v*.*.*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 env:
   DOTNET_NOLOGO: true
   DOTNET_CLI_TELEMETRY_OPTOUT: true
 
-permissions:
-  contents: read
-
 jobs:
-  # The tag must be on a commit whose CI passed, on Linux and on Windows: the build below runs on Linux only, and the
-  # publish cannot be undone (decided with JP, 2026-11-10, after the review before the first release). A CI still
-  # running is a failure too: run this workflow again once it is green.
-  ci:
-    name: CI Passed
+  # What is published is in main, and passed the CI on Linux and on Windows: the jobs below run on Linux only, and a
+  # publish cannot be undone (decided with JP, 2026-11-10). A CI still running is a failure too: run this workflow
+  # again once it is green.
+  verify:
+    name: Commit of main, CI passed
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions:
+      contents: read
       checks: read
 
     steps:
-      - name: Check the CI of the tagged commit
+      - name: Check the commit
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $runs = gh api "repos/$env:GITHUB_REPOSITORY/commits/$env:GITHUB_SHA/check-runs?per_page=100" | ConvertFrom-Json
-          if ($LASTEXITCODE -ne 0) { throw 'Could not read the checks of the tagged commit.' }
+          $api = "repos/$env:GITHUB_REPOSITORY"
+          $status = gh api "$api/compare/main...$env:GITHUB_SHA" --jq .status
+          if ($LASTEXITCODE -ne 0) { throw 'Could not compare the commit with main.' }
+          if ($status -notin 'identical', 'behind') { throw "The commit $env:GITHUB_SHA is not in main: publish from main only." }
+          Write-Host "$env:GITHUB_SHA is in main."
+
+          $runs = gh api "$api/commits/$env:GITHUB_SHA/check-runs?per_page=100" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { throw 'Could not read the checks of the commit.' }
           foreach ($name in 'Build & Test (ubuntu-latest)', 'Build & Test (windows-latest)') {
               # A check run again has a run of its own: the last one counts
-              $run = $runs.check_runs | Where-Object { $_.name -ceq $name } | Sort-Object id -Descending | Select-Object -First 1
-              if (-not $run) { throw "The tagged commit $env:GITHUB_SHA has no '$name' check: tag a commit of main." }
+              $run = $runs.check_runs | Where-Object { $_.name -ceq $name -and $_.app.slug -ceq 'github-actions' } |
+                  Sort-Object id -Descending | Select-Object -First 1
+              if (-not $run) { throw "The commit has no '$name' check." }
               if ($run.status -ne 'completed' -or $run.conclusion -ne 'success') {
-                  throw "'$name' of the tagged commit is $($run.status), $($run.conclusion): run this workflow again once the CI is green."
+                  throw "'$name' is $($run.status), $($run.conclusion): run this workflow again once the CI is green."
               }
               Write-Host "$name passed."
           }
 
-  # Everything that runs third-party code (PSScriptAnalyzer, Pester) runs here, without the Gallery API key
-  build:
-    name: Validate & Stage
-    needs: ci
+  # The third-party tools (Pester, PSScriptAnalyzer, smtp4dev) run here. Nothing of this job goes on: the package
+  # is built again in a job without them.
+  test:
+    name: Validate & Test
+    needs: verify
     runs-on: ubuntu-latest
+    timeout-minutes: 20
 
     steps:
-      # Actions are pinned by commit, tools by exact version, the mail libraries by the hashes in their lock
-      # file: nothing new runs here unreviewed
+      # Actions are pinned by commit, tools by exact version: nothing new runs here unreviewed
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Extract version from tag
-        run: echo "VERSION=${GITHUB_REF_NAME#v}" >> $GITHUB_ENV
-        shell: bash
-
-      - name: Install PSScriptAnalyzer and Pester
+      - name: Install Pester and PSScriptAnalyzer
         shell: pwsh
         run: |
-          Install-PSResource -Name PSScriptAnalyzer -Version '[1.25.0]' -Repository PSGallery -TrustRepository -Quiet
           Install-PSResource -Name Pester -Version '[6.2.0]' -Repository PSGallery -TrustRepository -Quiet
+          Install-PSResource -Name PSScriptAnalyzer -Version '[1.25.0]' -Repository PSGallery -TrustRepository -Quiet
 
       # smtp4dev, a fake mail server, for the tests against a real IMAP server, as in ci.yml (the same pin, also in
       # Tests/Container/Containerfile). A tool of the tests, never in the package.
@@ -71,83 +80,171 @@ jobs:
           dotnet tool install --global Rnwood.Smtp4dev --version 3.15.0
           Join-Path $HOME .dotnet tools >> $env:GITHUB_PATH
 
-      # Restores the mail libraries, parses every script, validates the manifest (that it matches the tag, and
-      # has the notes of its version), runs PSScriptAnalyzer and the tests, stages ./out/ElektoImapPosh and
-      # imports it. With -ExpectedVersion, Build.ps1 also fails when smtp4dev is not on the PATH, rather than
-      # skip the tests against it.
-      - name: Validate and stage
+      # Without smtp4dev on the PATH, the tests against it would be skipped rather than fail. With -ExpectedVersion,
+      # Build.ps1 checks that too, but a rehearsal has no version to give it.
+      - name: Validate and test
         shell: pwsh
-        run: ./Build.ps1 -ExpectedVersion $env:VERSION
+        run: |
+          Get-Command smtp4dev -CommandType Application -ErrorAction Stop | Out-Null
+          $expected = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME -replace '^v' }
+          ./Build.ps1 -ExpectedVersion $expected
 
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+  # Builds what is published, with nothing but this repository, PowerShell and the .NET SDK of the runner: no tool is
+  # installed here, and this job starts after the one that has them ended. The mail libraries come from NuGet again,
+  # and the restore fails unless they have the hashes of Dependencies/packages.lock.json.
+  package:
+    name: Package
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # With a tag, Build.ps1 also checks that the manifest has its version. The .nupkg goes to the Gallery; the
+      # zip, to the GitHub release.
+      - name: Build the package
+        shell: pwsh
+        run: |
+          $expected = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME -replace '^v' }
+          ./Build.ps1 -StageOnly -ExpectedVersion $expected
+          $version = (Import-PowerShellDataFile ./out/ElektoImapPosh/ElektoImapPosh.psd1).ModuleVersion
+          New-Item -ItemType Directory ./package | Out-Null
+          Compress-PSResource -Path ./out/ElektoImapPosh -DestinationPath ./package
+          Compress-Archive -Path ./out/ElektoImapPosh -DestinationPath "./package/ElektoImapPosh-$version.zip"
+          Copy-Item ./out/ElektoImapPosh/ElektoImapPosh.psd1 ./package
+          Get-ChildItem ./package -File | Get-FileHash | ForEach-Object { "$($_.Hash)  $(Split-Path $_.Path -Leaf)" }
+
+      - id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: package
-          path: out/ElektoImapPosh
+          path: package
           if-no-files-found: error
           retention-days: 7
 
-  # The API key exists only here, in a job that installs nothing: it takes the staged package and
-  # publishes it with PSResourceGet, which ships with PowerShell
+  # The API key is a secret of the environment 'gallery', which only lets in tags v*.*.* and waits for an approval.
+  # GitHub asks for no second factor to approve, and a token can do it: so the comment of the approval must carry
+  # the six digits that an authenticator app shows at that moment, or nothing is published. This job checks out
+  # nothing and installs nothing: it takes the package by the id that the job above gave, attests where it was
+  # built, and publishes it with PSResourceGet, which ships with PowerShell.
   publish:
     name: Publish
-    needs: build
+    needs: package
+    if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
-    permissions: {}
+    timeout-minutes: 15
+    environment: gallery
+    permissions:
+      actions: read         # the comment of the approval
+      id-token: write       # the signing certificate of the attestation
+      attestations: write   # stores the attestation with the repository
 
     steps:
+      # RFC 6238, as the authenticator apps have it: SHA-1, six digits, thirty seconds. The codes of the last five
+      # minutes pass, for the time that the job takes to start. Too late, or mistyped: run the failed jobs again,
+      # and approve with a new code.
+      - name: Check the code in the approval
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APPROVAL_TOTP_SECRET: ${{ secrets.APPROVAL_TOTP_SECRET }}
+        run: |
+          $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+          $secret = "$env:APPROVAL_TOTP_SECRET".ToUpperInvariant() -replace '[\s=]'
+          if ($secret -cnotmatch '^[A-Z2-7]{32,}$') { throw "The environment 'gallery' has no valid secret APPROVAL_TOTP_SECRET." }
+
+          $approvals = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID/approvals" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { throw 'Could not read the approval of this run.' }
+          $given = foreach ($approval in $approvals) {
+              if ($approval.state -ceq 'approved' -and $approval.environments.name -ccontains 'gallery') {
+                  [regex]::Match($approval.comment, '(?<![0-9])[0-9]{3} ?[0-9]{3}(?![0-9])').Value -replace ' '
+              }
+          }
+          $given = @($given | Where-Object { $_ })
+          if (-not $given) { throw 'Write the six digits of the authenticator app in the comment of the approval.' }
+
+          $bits = -join $(foreach ($letter in $secret.ToCharArray()) {
+                  [Convert]::ToString('ABCDEFGHIJKLMNOPQRSTUVWXYZ234567'.IndexOf($letter), 2).PadLeft(5, '0')
+              })
+          $key = [byte[]]@(for ($i = 0; $i + 8 -le $bits.Length; $i += 8) { [Convert]::ToByte($bits.Substring($i, 8), 2) })
+          $step = [long][Math]::Floor($now / 30)
+          $valid = foreach ($past in -1..10) {
+              $counter = [BitConverter]::GetBytes([long]($step - $past))
+              [Array]::Reverse($counter)
+              $hash = [Security.Cryptography.HMACSHA1]::HashData($key, $counter)
+              $offset = $hash[-1] -band 15
+              $number = [BitConverter]::ToInt32([byte[]]$hash[($offset + 3)..$offset], 0) -band 0x7fffffff
+              ($number % 1000000).ToString('000000')
+          }
+          if (-not ($given | Where-Object { $_ -cin $valid })) {
+              throw 'The code in the approval is wrong or too old: run the failed jobs again, and approve with a new one.'
+          }
+          Write-Host 'The code in the approval is right.'
+
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: package
-          path: out/ElektoImapPosh
+          artifact-ids: ${{ needs.package.outputs.artifact-id }}
+          path: package
+
+      - name: Attest where the package was built
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            package/*.nupkg
+            package/*.zip
 
       - name: Publish
         shell: pwsh
         env:
           PSGALLERY_API_KEY: ${{ secrets.PSGALLERY_API_KEY }}
         run: |
-          if (-not $env:PSGALLERY_API_KEY) { throw "Secret PSGALLERY_API_KEY is not set." }
           # A version on the Gallery cannot be pushed again: when it is there, this is a run again after the release
           # job failed, and only that job has work left
-          $version = (Import-PowerShellDataFile ./out/ElektoImapPosh/ElektoImapPosh.psd1).ModuleVersion
+          $version = (Import-PowerShellDataFile ./package/ElektoImapPosh.psd1).ModuleVersion
           if (Find-PSResource -Name ElektoImapPosh -Version "[$version]" -Repository PSGallery -ErrorAction Ignore) {
               Write-Host "ElektoImapPosh $version is on the Gallery already."
               return
           }
-          Publish-PSResource -Path ./out/ElektoImapPosh -Repository PSGallery -ApiKey $env:PSGALLERY_API_KEY
+          if (-not $env:PSGALLERY_API_KEY) { throw "The environment 'gallery' has no secret PSGALLERY_API_KEY." }
+          Publish-PSResource -NupkgPath "./package/ElektoImapPosh.$version.nupkg" -Repository PSGallery -ApiKey $env:PSGALLERY_API_KEY
 
   # Once the package is on the Gallery: a GitHub release for the tag, with that version's notes from
   # the manifest and the package as a zip for machines without the Gallery. The token that can write
   # to the repository exists only here, in a job that installs nothing.
   release:
     name: GitHub Release
-    needs: publish
+    needs: [package, publish]
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: write
 
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: package
-          path: out/ElektoImapPosh
+          artifact-ids: ${{ needs.package.outputs.artifact-id }}
+          path: package
 
+      # Releases are immutable: gh creates a draft, attaches the zip and only then publishes it
       - name: Create the release
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $manifest = Import-PowerShellDataFile ./out/ElektoImapPosh/ElektoImapPosh.psd1
+          $manifest = Import-PowerShellDataFile ./package/ElektoImapPosh.psd1
           $version = $manifest.ModuleVersion
           $pattern = '(?ms)^## ' + [regex]::Escape($version) + '[ \t]*\r?\n(.*?)(?=^## |\z)'
           $section = [regex]::Match($manifest.PrivateData.PSData.ReleaseNotes, $pattern).Groups[1].Value.Trim()
           if (-not $section) { throw "The manifest has no release notes for $version." }
+          # GitHub shows each line break as a break: a paragraph is one line
+          $section = $section -replace '(?<=\S)[ \t]*\r?\n(?=[^\s\-*#>])', ' '
 
           $zip = "ElektoImapPosh-$version.zip"
-          Compress-Archive -Path ./out/ElektoImapPosh -DestinationPath $zip
-
-          # GitHub shows each line break of the notes of a release as a break, so a paragraph is one line, as is each
-          # item of the notes in the manifest (found by the session that brought these checks to ElektoMailPosh,
-          # 2026-11-11: the note on Unblock-File was cut in three lines). A string continued with + stays one line.
           $fence = '```'
           $notes = @(
               $section
@@ -155,27 +252,22 @@ jobs:
               "Install it from the [PowerShell Gallery](https://www.powershellgallery.com/packages/ElektoImapPosh/$version):"
               ''
               "${fence}powershell"
-              "Install-Module -Name ElektoImapPosh -RequiredVersion $version"
+              "Install-Module -Name ElektoImapPosh -RequiredVersion $version -Repository PSGallery"
               $fence
               ''
               'Without access to the Gallery, extract `' + $zip + '` into a folder listed in `$env:PSModulePath`.' +
                   ' On Windows, run `Unblock-File` on the zip before extracting it: the files of the module are not' +
                   ' signed, and under the default execution policy (RemoteSigned) PowerShell refuses to load them' +
                   ' once Explorer extracted them with the Mark of the Web of the download.'
+              ''
+              'To check that the zip was built by the workflow of this repository:'
+              ''
+              "${fence}powershell"
+              "gh attestation verify $zip --repo $env:GITHUB_REPOSITORY"
+              $fence
           )
           Set-Content -Path notes.md -Value $notes -Encoding utf8
 
-          # A release that exists is from a run that failed after creating it: its zip and notes are replaced, so
-          # that "Re-run failed jobs" mends it
-          gh release view $env:GITHUB_REF_NAME --repo $env:GITHUB_REPOSITORY *> $null
-          if ($LASTEXITCODE -eq 0) {
-              gh release upload $env:GITHUB_REF_NAME $zip --repo $env:GITHUB_REPOSITORY --clobber
-              if ($LASTEXITCODE -ne 0) { throw 'Could not upload the zip to the release.' }
-              gh release edit $env:GITHUB_REF_NAME --repo $env:GITHUB_REPOSITORY --notes-file notes.md
-              if ($LASTEXITCODE -ne 0) { throw 'Could not write the notes of the release.' }
-          }
-          else {
-              gh release create $env:GITHUB_REF_NAME $zip --repo $env:GITHUB_REPOSITORY --verify-tag `
-                  --title $env:GITHUB_REF_NAME --notes-file notes.md
-              if ($LASTEXITCODE -ne 0) { throw 'Could not create the release.' }
-          }
+          gh release create $env:GITHUB_REF_NAME "package/$zip" --repo $env:GITHUB_REPOSITORY --verify-tag `
+              --title $env:GITHUB_REF_NAME --notes-file notes.md
+          if ($LASTEXITCODE -ne 0) { throw 'Could not create the release.' }

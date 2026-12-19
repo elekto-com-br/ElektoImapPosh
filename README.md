@@ -354,6 +354,21 @@ Save-ImapMessage work -Folder All -MessageId '<CAF8kLm1x@mail.gmail.com>' -Path 
 - The file is named after the UID and the subject (`12045-Proposal for 2027.eml`, or `12045.eml` without a subject), made safe as the name of an attachment is, since the sender writes the subject; a `/` in it is `_`. It is written as attachments are: under a temporary name, then renamed; on Windows with the Mark of the Web, as every file saved from a message, which tells Windows and the programs that read it that the file came from the internet; in place of another file only with `-Force` (`MessageFileExists`), and never in place of a directory or a read-only file. Ctrl+C while it is written saves nothing. `-WhatIf` shows the file it would be, without downloading the message.
 - Under a policy, the message is saved only when the policy lets it be read, and lets every one of its parts be saved, attachments and inline parts alike, as `Save-ImapAttachment -Inline` would save them: the file carries them all. Otherwise a `MessageWithheld` error says why, and nothing is downloaded. `MaxMessageSize` holds the message by the size the server tells, before it is downloaded, and by its own after. A search by Message-ID, as every search, finds only the messages of the days that `MaxAgeDays` allows.
 
+## Security
+
+Every release after 0.9.0 is built by [a public workflow](https://github.com/elekto-com-br/ElektoImapPosh/blob/main/.github/workflows/publish.yml), from a commit of `main` that passed the tests on Windows and Linux, in a job with no third-party tools. A person approves each publication, with a one-time code. Its only binaries are the mail libraries, MailKitLite and MimeKitLite, restored from NuGet by the hashes in [packages.lock.json](https://github.com/elekto-com-br/ElektoImapPosh/blob/main/Dependencies/packages.lock.json).
+
+Those packages carry a build provenance attestation. To check the one that the Gallery serves:
+
+```powershell
+Invoke-WebRequest https://www.powershellgallery.com/api/v2/package/ElektoImapPosh/<version> -OutFile ElektoImapPosh.nupkg
+gh attestation verify ElektoImapPosh.nupkg --repo elekto-com-br/ElektoImapPosh
+```
+
+The files are not Authenticode signed. In production, pin the version you install.
+
+Found a vulnerability? [Report it privately](https://github.com/elekto-com-br/ElektoImapPosh/security/advisories/new), not in an issue.
+
 ## Building from Source
 
 Building needs the [.NET SDK](https://dotnet.microsoft.com/download) 10 or later, which restores the mail libraries from NuGet:
